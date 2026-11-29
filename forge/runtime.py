@@ -18,6 +18,11 @@ MODEL = "gpt-6.2-sol"
 EFFORT = {"rebel": "high", "inventor": "high", "hacker": "medium",
           "scientist": "high", "producer": "medium"}
 PERSONAS = tuple(EFFORT)
+READ_CONCURRENCY = 5
+WRITE_CONCURRENCY = 2
+FACT_FILES = (".maverick/PROJECT.md", ".maverick/STATE.md", ".maverick/knowledge/INDEX.md")
+MAX_FACT_FILE_BYTES = 12000
+MAX_GIT_STATUS_LINES = 40
 _spec = importlib.util.spec_from_file_location("forge_contributions", ROOT / "scripts/contributions.py")
 ledger = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ledger)
@@ -48,6 +53,17 @@ def nonempty(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def sanitize_report(value):
+    if not isinstance(value, dict):
+        return value
+    cleaned = dict(value)
+    for key in ("evidence", "files_changed", "commands_run"):
+        items = cleaned.get(key)
+        if isinstance(items, list) and all(isinstance(item, str) for item in items):
+            cleaned[key] = [item.strip() for item in items if item.strip()]
+    return cleaned
+
+
 def valid_report(value: dict) -> bool:
     required = {"status", "summary", "next_step", "evidence", "files_changed", "commands_run"}
     return (isinstance(value, dict) and set(value) == required
@@ -63,7 +79,8 @@ class ForgeRuntime:
         self.project = Path(project).expanduser().resolve() if project else None
         self.codex_bin = codex_bin or os.environ.get("CODEX_BIN") or "codex"
         self.lock = threading.RLock()
-        self.slots = threading.BoundedSemaphore(2)
+        self.read_slots = threading.BoundedSemaphore(READ_CONCURRENCY)
+        self.write_slots = threading.BoundedSemaphore(WRITE_CONCURRENCY)
         self.runs: dict[str, Path] = {}
         self.processes: dict[str, subprocess.Popen] = {}
         self.active: set[str] = set()
@@ -134,7 +151,67 @@ class ForgeRuntime:
         installed = project / ".agents/skills/maverick-forge" / relative
         return installed if installed.is_file() else ROOT / relative
 
-    def _prompt(self, run: dict, instruction: str, initial: bool) -> str:
+    @staticmethod
+    def _git_snapshot(project: Path) -> str:
+        git = shutil.which("git")
+        if not git:
+            return ""
+        try:
+            branch = subprocess.run([git, "rev-parse", "--abbrev-ref", "HEAD"], cwd=project,
+                                    capture_output=True, text=True, timeout=5, check=False)
+            if branch.returncode != 0:
+                return ""
+            head = subprocess.run([git, "rev-parse", "--short", "HEAD"], cwd=project,
+                                  capture_output=True, text=True, timeout=5, check=False)
+            status = subprocess.run([git, "status", "--short"], cwd=project,
+                                    capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        lines = [line for line in status.stdout.splitlines() if line.strip()]
+        if len(lines) > MAX_GIT_STATUS_LINES:
+            lines = lines[:MAX_GIT_STATUS_LINES] + [f"... ({len(lines) - MAX_GIT_STATUS_LINES} more lines truncated)"]
+        body = "\n".join(lines) if lines else "(clean working tree)"
+        return (f"### Git 快照\n"
+                f"- branch: {branch.stdout.strip()}\n"
+                f"- head: {head.stdout.strip() if head.returncode == 0 else 'unknown'}\n"
+                f"```text\n{body}\n```")
+
+    @classmethod
+    def _build_fact_pack(cls, project: Path) -> str:
+        sections = []
+        git_block = cls._git_snapshot(project)
+        if git_block:
+            sections.append(git_block)
+        for relative in FACT_FILES:
+            file_path = project / relative
+            if not file_path.is_file():
+                continue
+            raw = file_path.read_bytes()
+            if len(raw) > MAX_FACT_FILE_BYTES:
+                content = raw[:MAX_FACT_FILE_BYTES].decode("utf-8", errors="replace").rstrip()
+                content += f"\n... (truncated at {MAX_FACT_FILE_BYTES} bytes; read {relative} only if needed)"
+            else:
+                content = raw.decode("utf-8", errors="replace").rstrip()
+            if content:
+                sections.append(f"### {relative}\n{content}")
+        return "\n\n".join(sections)
+
+    def _shared_fact_pack(self, project: Path, task: Path) -> str:
+        pack_path = task / "shared_facts.md"
+        with self.lock:
+            if pack_path.is_file():
+                return pack_path.read_text(encoding="utf-8")
+            content = self._build_fact_pack(project)
+            pack_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = pack_path.with_name(f".{pack_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temporary.write_text(content + ("\n" if content and not content.endswith("\n") else ""), encoding="utf-8")
+                temporary.replace(pack_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return content
+
+    def _prompt(self, run: dict, instruction: str, initial: bool, fact_pack: str = "") -> str:
         project = Path(run["project"])
         persona = run["persona"]
         personality = self._asset(project, f"personas/{persona}.md").read_text(encoding="utf-8")
@@ -150,6 +227,25 @@ class ForgeRuntime:
         if persona == "inventor":
             atlas_path = self._asset(project, "knowledge/INDEX.md")
             atlas = f"\n## 跨学科知识入口\n路径：{atlas_path}\n{atlas_path.read_text(encoding='utf-8')}\n"
+        if fact_pack.strip():
+            facts_intro = (
+                "下方已注入本任务的共享只读事实快照（Git 状态与 .maverick 基础文档），"
+                "无需重复执行 git status 或重读这些基础文件；直接按任务需要读取具体代码、日志和领域材料。"
+                "人格偏好、项目事实和推测应分清。"
+            )
+            facts_block = f"\n## 共享只读事实快照\n{fact_pack.strip()}\n"
+        elif run.get("session_id"):
+            facts_intro = (
+                f"共享只读事实快照已在首轮注入（如需复查见 .maverick/forge/tasks/{run['task_id']}/shared_facts.md），"
+                "无需重复执行 git status 或重读基础文档；直接聚焦本次新证据与行动。"
+            )
+            facts_block = ""
+        else:
+            facts_intro = (
+                "按任务需要读取存在的 .maverick/PROJECT.md、.maverick/STATE.md、.maverick/knowledge/INDEX.md、"
+                "领域材料和具体代码。人格偏好、项目事实和推测应分清。"
+            )
+            facts_block = ""
         return f"""# Maverick Forge · {persona.capitalize()}
 
 AGY 主对话是唯一 Maverick。当前真实 Codex 会话固定为 {persona.capitalize()}，
@@ -165,6 +261,10 @@ AGY 主对话是唯一 Maverick。当前真实 Codex 会话固定为 {persona.ca
 收窄算法有效区间或改掉核心机制；把此类路线变化及依据交给 AGY 决定。
 普通实现细节自己完成。运行能改变当前判断的检查，已有证据够用就停止重复验证。
 
+事实诚实不等于行动保守：汇报结果、失败点和证据边界时必须 100% 诚实、绝不夸大或编造；
+但提出方案、设计实验与推进研发时必须面向突破，给出能赢的具体机制与下一步动作，
+禁止把“建议维持现状 / 保持 OPEN / 冻结不动”当作默认安全牌。
+
 ## 完整人格
 {personality}
 
@@ -174,15 +274,14 @@ AGY 主对话是唯一 Maverick。当前真实 Codex 会话固定为 {persona.ca
 ## 事实入口
 项目：{project}
 任务：{run['task_id']}
-阅读存在的 .maverick/PROJECT.md、.maverick/STATE.md、.maverick/knowledge/INDEX.md，
-再按任务需要读取领域材料和具体代码。人格偏好、项目事实和推测应分清。
-{atlas}
+{facts_intro}
+{facts_block}{atlas}
 ## 本次委派
 {instruction}
 
 ## 返回
 只用要求的 JSON 结构返回。summary 写实际结论与理由；next_step 写最有用的下一步；
-evidence 引用真正读过或产生的文件/命令结果，不能伪造。files_changed 和 commands_run
+evidence 引用真正读过或产生的文件/命令结果，不能伪造，也不要塞入空白占位项。files_changed 和 commands_run
 如实填写，没有就用空数组。completed 表示这次委派完成，不表示提案已经有效。
 """
 
@@ -254,6 +353,7 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造。file
         project = Path(run["project"])
         task = self._task(project, run["task_id"])
         initial_scope = not (task / "decision.json").exists()
+        slot_pool = self.read_slots if initial_scope else self.write_slots
         run["round"] += 1
         round_dir = path.parent / f"round-{run['round']}"
         round_dir.mkdir(parents=True, exist_ok=False)
@@ -270,12 +370,14 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造。file
             while not acquired:
                 if run_id in self.cancelled or self.closed:
                     raise ValueError("Run was cancelled while queued.")
-                acquired = self.slots.acquire(timeout=0.25)
-            text = self._prompt(run, instruction, initial_scope)
+                acquired = slot_pool.acquire(timeout=0.25)
+            fact_pack = "" if run.get("session_id") else self._shared_fact_pack(project, task)
+            text = self._prompt(run, instruction, initial_scope, fact_pack=fact_pack)
             (round_dir / "prompt.md").write_text(text, encoding="utf-8")
             command = self._command(run, result_path)
             write_json(round_dir / "invocation.json", {"argv": command, "cwd": str(project),
-                                                       "initial_judgment_scope": initial_scope})
+                                                       "initial_judgment_scope": initial_scope,
+                                                       "concurrency_lane": "read" if initial_scope else "write"})
             with (round_dir / "stderr.log").open("w", encoding="utf-8") as stderr, \
                     (round_dir / "events.jsonl").open("w", encoding="utf-8") as events:
                 with self.lock:
@@ -311,7 +413,10 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造。file
                             if nonempty(event.get(source)):
                                 run[target] = event[source]
                 run["exit_code"] = process.wait()
-            report = read_json(result_path) if result_path.exists() else None
+            raw_report = read_json(result_path) if result_path.exists() else None
+            report = sanitize_report(raw_report)
+            if report is not None and report != raw_report:
+                write_json(result_path, report)
             if not valid_report(report):
                 raise ValueError(f"Codex exited with code {run['exit_code']} without a valid structured report. "
                                  f"Read {round_dir / 'stderr.log'} for the actual CLI error.")
@@ -340,7 +445,7 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造。file
             run["error"] = str(error)
         finally:
             if acquired:
-                self.slots.release()
+                slot_pool.release()
             with self.lock:
                 self.processes.pop(run_id, None)
                 self.active.discard(run_id)

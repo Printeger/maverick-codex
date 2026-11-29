@@ -38,9 +38,18 @@ def fixture(root: Path) -> tuple[Path, Path]:
             print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
         if "MOCK_WAIT" in instruction:
             time.sleep(20)
+        evidence = ["input.txt"]
+        files_changed = []
+        commands_run = ["read input.txt"]
+        if "MOCK_TRAILING_BLANK" in instruction:
+            evidence = ["input.txt", "", "   "]
+            files_changed = [""]
+            commands_run = ["read input.txt", " "]
+        elif "MOCK_ALL_BLANK_EVIDENCE" in instruction:
+            evidence = ["", "  "]
         report = {"status": "completed", "summary": persona + " returned a concrete judgment",
-                  "next_step": "Try the discriminating experiment.", "evidence": ["input.txt"],
-                  "files_changed": [], "commands_run": ["read input.txt"]}
+                  "next_step": "Try the discriminating experiment.", "evidence": evidence,
+                  "files_changed": files_changed, "commands_run": commands_run}
         path = pathlib.Path(args[args.index("-o") + 1])
         path.write_text("not json" if "MOCK_BAD_REPORT" in instruction else json.dumps(report))
         print(json.dumps({"type": "turn.completed"}), flush=True)
@@ -116,25 +125,51 @@ def test_failure_cancel_recovery(root: Path):
         assert retry["initial_complete"]
         if result["session_id"]:
             assert retry["session_id"] == result["session_id"]
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        pending = [pool.submit(runtime.dispatch, str(project), "cancel", role, "MOCK_WAIT")
-                   for role in ("rebel", "inventor", "hacker")]
+    # Read-only initial judgments allow all 5 personas to run concurrently.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        pending_read = [pool.submit(runtime.dispatch, str(project), "read-five", role, "MOCK_WAIT")
+                        for role in PERSONAS]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            workers = runtime.status(str(project), "cancel")["workers"]
-            if len(workers) == 3 and sum(x["status"] == "running" for x in workers.values()) == 2:
+            workers = runtime.status(str(project), "read-five")["workers"]
+            if len(workers) == 5 and sum(x["status"] == "running" for x in workers.values()) == 5:
                 break
             time.sleep(0.02)
         else:
-            raise AssertionError("Expected two running workers and one queued worker.")
-        queued = next(worker for worker in workers.values() if worker["status"] == "queued")
-        runtime.cancel(queued["run_id"])
+            raise AssertionError("Expected all five read-only initial workers to run concurrently.")
         for worker in workers.values():
+            runtime.cancel(worker["run_id"])
+        assert all(future.result(timeout=8)["status"] == "cancelled" for future in pending_read)
+
+    # Post-decision write executions stay capped at 2 running + 1 queued.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        init_results = [future.result(timeout=20) for future in
+                        [pool.submit(runtime.dispatch, str(project), "write-cap", role, "Inspect.")
+                         for role in PERSONAS]]
+    runtime.decide(str(project), "write-cap", "Proceed to bounded write execution.")
+    write_targets = [result["run_id"] for result in init_results[:3]]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = [pool.submit(runtime.resume, run_id, "MOCK_WAIT") for run_id in write_targets]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            workers = runtime.status(str(project), "write-cap")["workers"]
+            subset = [w for w in workers.values() if w["run_id"] in write_targets]
+            if (len(subset) == 3
+                    and sum(x["status"] == "running" for x in subset) == 2
+                    and sum(x["status"] == "queued" for x in subset) == 1):
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("Expected two running write workers and one queued write worker.")
+        queued = next(worker for worker in subset if worker["status"] == "queued")
+        runtime.cancel(queued["run_id"])
+        for worker in subset:
             if worker["run_id"] != queued["run_id"]:
                 runtime.cancel(worker["run_id"])
         assert all(future.result(timeout=8)["status"] == "cancelled" for future in pending)
         calls = [json.loads(line) for line in (project / "calls.jsonl").read_text().splitlines()]
-        assert not any(call["persona"] == queued["persona"] and "MOCK_WAIT" in call["prompt"] for call in calls)
+        assert not any(call["persona"] == queued["persona"] and "resume" in call["argv"]
+                       and "MOCK_WAIT" in call["prompt"] for call in calls)
     recover_path = project / ".maverick/forge/tasks/MOCK_FAIL/rebel/run.json"
     saved = read_json(recover_path)
     saved.update(status="queued", bridge_pid=None, pid=None)
@@ -185,8 +220,50 @@ def test_mcp(root: Path):
     assert process.wait(timeout=10) == 0, process.stderr.read()
 
 
+def test_v2_sanitize_fact_pack_and_posture(root: Path):
+    project, codex = fixture(root)
+    (project / ".maverick/knowledge").mkdir(parents=True)
+    (project / ".maverick/PROJECT.md").write_text("# Project Fact\nUnique marker: FACT_PACK_PROJECT_OK\n")
+    (project / ".maverick/STATE.md").write_text("# State Fact\nUnique marker: FACT_PACK_STATE_OK\n")
+    (project / ".maverick/knowledge/INDEX.md").write_text("# Index Fact\nUnique marker: FACT_PACK_INDEX_OK\n")
+    runtime = ForgeRuntime(project, str(codex))
+
+    # 1. Trailing blank strings in evidence/files_changed/commands_run are auto-cleaned.
+    cleaned = runtime.dispatch(str(project), "v2-clean", "rebel", "MOCK_TRAILING_BLANK")
+    assert cleaned["status"] == "completed" and cleaned["initial_complete"], cleaned
+    assert cleaned["report"]["evidence"] == ["input.txt"]
+    assert cleaned["report"]["files_changed"] == []
+    assert cleaned["report"]["commands_run"] == ["read input.txt"]
+    disk_report = read_json(Path(cleaned["report_path"]))
+    assert disk_report["evidence"] == ["input.txt"]
+
+    # 2. All-blank evidence still fails initial_complete (honesty preserved).
+    all_blank = runtime.dispatch(str(project), "v2-clean", "scientist", "MOCK_ALL_BLANK_EVIDENCE")
+    assert all_blank["status"] == "completed" and not all_blank["initial_complete"], all_blank
+    assert "evidence" in (all_blank["error"] or "").lower()
+
+    # 3. Shared fact pack is cached once per task and injected on initial rounds, not duplicated on resume.
+    shared_path = project / ".maverick/forge/tasks/v2-clean/shared_facts.md"
+    assert shared_path.is_file()
+    shared_text = shared_path.read_text(encoding="utf-8")
+    assert "FACT_PACK_PROJECT_OK" in shared_text
+    assert "FACT_PACK_STATE_OK" in shared_text
+    assert "FACT_PACK_INDEX_OK" in shared_text
+    calls = [json.loads(line) for line in (project / "calls.jsonl").read_text().splitlines()]
+    assert "## 共享只读事实快照" in calls[0]["prompt"]
+    assert "FACT_PACK_PROJECT_OK" in calls[0]["prompt"]
+    assert "事实诚实不等于行动保守" in calls[0]["prompt"]
+
+    resumed = runtime.resume(cleaned["run_id"], "Follow up with a new mechanism.")
+    assert resumed["status"] == "completed"
+    last_call = json.loads((project / "calls.jsonl").read_text().splitlines()[-1])
+    assert "## 共享只读事实快照" not in last_call["prompt"]
+    assert "shared_facts.md" in last_call["prompt"]
+    runtime.close()
+
+
 def main():
-    for test in (test_lifecycle, test_failure_cancel_recovery, test_mcp):
+    for test in (test_lifecycle, test_failure_cancel_recovery, test_v2_sanitize_fact_pack_and_posture, test_mcp):
         with tempfile.TemporaryDirectory(prefix="forge-bridge-") as directory:
             test(Path(directory))
         print(f"PASS {test.__name__}")

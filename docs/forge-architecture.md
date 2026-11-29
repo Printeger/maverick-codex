@@ -1,4 +1,4 @@
-# Forge 0.1.0：运行边界与协议
+# Forge 2.0.0：运行边界与协议
 
 ## 两种执行者，六个人格
 
@@ -13,7 +13,7 @@ MCP 桥接仅做进程、会话和结果管理，不内置另一个模型、模�
 
 - `scripts/forge.py`：安装、更新、doctor、固定模型启动。
 - `forge/server.py`：JSON-RPC / MCP stdio，短调用即时返回，长调用在线程中等待 Codex。
-- `forge/runtime.py`：固定模型、人格拼装、两并发队列、进程取消、精确会话续接、记录实际返回。
+- `forge/runtime.py`：固定模型、人格拼装、共享只读事实快照（`shared_facts.md`）、报告空白项自动清洗、读写解耦并发队列（只读首判 5 并发 / 写入执行 2 并发）、进程取消、精确会话续接、记录实际返回。
 - `forge/report.schema.json`：本轮状态、结论、下一步、证据、修改文件及实际命令。
 - `scripts/contributions.py`：复用原版 ledger，兼容旧任务，不新建一套评分系统。
 

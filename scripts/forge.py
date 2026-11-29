@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.1.0"
+VERSION = "2.0.0"
 NAME = "maverick-forge"
 MODEL = "gemini-4-neon-high"
 ROLES = ("maverick", "rebel", "inventor", "hacker", "scientist", "producer")
@@ -150,6 +150,10 @@ implementation assumptions are open to challenge. AGY decides changes to core
 mechanisms, objectives or effective operating ranges; ordinary implementation is
 autonomous. Select a worthwhile mechanism, then make its experiment small. Do not
 shrink an open research goal into a parameter tweak merely to minimize the diff.
+Separate factual honesty from conservative action: report results and limits with
+100% honesty and zero fabrication, but propose breakthrough-oriented mechanisms
+that can actually win—never default to "keep OPEN / freeze / do nothing" as a
+safe reflex.
 Personality changes require an explicit user update; project facts stay separate.
 """
     if kind == "GEMINI.md":

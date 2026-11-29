@@ -9,7 +9,7 @@ Maverick Forge 是原 Maverick Codex 的独立分支版本。AGY 直接承担 Ma
 保留原来的六种个性、跨学科机制库、项目记忆和贡献报告。
 没有第七个“管理者”，没有 Research / Execution 分流，也不自动切换模型。
 
-- **当前产品：Forge 0.1.0**，分支 [`maverick-forge`](https://github.com/Printeger/maverick-codex/tree/maverick-forge)。
+- **当前产品：Forge 2.0.0**，分支 [`maverick-forge`](https://github.com/Printeger/maverick-codex/tree/maverick-forge)。
 - 原版 Maverick Codex 保留在 [`main`](https://github.com/Printeger/maverick-codex/tree/main)。
 - 运行环境：macOS / Linux / WSL，Python 3.11+、AGY CLI、Codex CLI；两个客户端使用你已有的登录。
 

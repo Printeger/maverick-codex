@@ -31,7 +31,8 @@ def tool(name: str, description: str, properties: dict, required: tuple[str, ...
 TOOLS = [
     tool("forge_dispatch", "Start one real independent Codex persona judgment. Call once for each of the five personas. "
          "AGY runs this tool in the background and receives its final result automatically; do not poll. "
-         "Full OS access, fixed role model, at most two running Codex processes.",
+         "Full OS access, fixed role model, up to five concurrent read-only initial judgments "
+         "and at most two concurrent post-decision write executions.",
          {"project": PROJECT, "task_id": TASK, "persona": {"type": "string", "enum": list(PERSONAS)},
           "prompt": string("Goal, actual boundaries and primary evidence; do not predetermine the answer.")},
          ("project", "task_id", "persona", "prompt")),
