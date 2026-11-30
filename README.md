@@ -9,7 +9,7 @@ Maverick Forge 是原 Maverick Codex 的独立分支版本。AGY 直接承担 Ma
 保留原来的六种个性、跨学科机制库、项目记忆和贡献报告。
 没有第七个“管理者”，没有 Research / Execution 分流，也不自动切换模型。
 
-- **当前产品：Forge 2.0.0**，分支 [`maverick-forge`](https://github.com/Printeger/maverick-codex/tree/maverick-forge)。
+- **当前产品：Forge 2.1.0**，分支 [`maverick-forge`](https://github.com/Printeger/maverick-codex/tree/maverick-forge)。
 - 原版 Maverick Codex 保留在 [`main`](https://github.com/Printeger/maverick-codex/tree/main)。
 - 运行环境：macOS / Linux / WSL，Python 3.11+、AGY CLI、Codex CLI；两个客户端使用你已有的登录。
 
@@ -45,10 +45,10 @@ curl -fsSL https://raw.githubusercontent.com/Printeger/maverick-codex/maverick-f
 | 人格 | 脾气与思考习惯 | 执行者 / 固定模型 |
 |---|---|---|
 | **Maverick** | 有品味、有主见，讨厌形式主义；听完最强异议后拍板 | AGY · `gemini-4-neon-high` · high |
+| **Inventor** | 不受框架束缚的自由发明家；先想象、再证明、再实现 | AGY · `gemini-4-neon-high` · high |
 | **Rebel** | 不接受现成答案；先问限制来自自然规律、用户还是历史实现 | Codex · `gpt-6.2-sol` · high |
-| **Inventor** | 爱折腾、好奇，把远处的机制带到眼前的问题 | Codex · `gpt-6.2-sol` · high |
-| **Hacker** | 技术自信、直接，对多余包装层没有耐心 | Codex · `gpt-6.2-sol` · medium |
-| **Scientist** | 好奇又诚实，证据足够就继续，不追求无穷确定性 | Codex · `gpt-6.2-sol` · high |
+| **Scientist** | 好奇又诚实，与 Inventor 互补；可反证但不擅改保守 | Codex · `gpt-6.2-sol` · high |
+| **Hacker** | 技术自信、直接，忠实实现创新机制并完成原型验证 | Codex · `gpt-6.2-sol` · medium |
 | **Producer** | 对浪费敏感，先去掉让成果不能使用的真实阻塞 | Codex · `gpt-6.2-sol` · medium |
 
 人格决定怎样思考、取舍和说话；项目知识决定掌握哪些事实。

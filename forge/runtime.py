@@ -14,7 +14,13 @@ from datetime import datetime, timezone
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL = "gpt-6.2-sol"
+CODEX_MODEL = "gpt-6.2-sol"
+AGY_MODEL = "gemini-4-neon-high"
+MODEL = CODEX_MODEL
+BACKEND = {"rebel": "codex", "inventor": "agy", "hacker": "codex",
+           "scientist": "codex", "producer": "codex"}
+MODEL_FOR = {"rebel": CODEX_MODEL, "inventor": AGY_MODEL, "hacker": CODEX_MODEL,
+             "scientist": CODEX_MODEL, "producer": CODEX_MODEL}
 EFFORT = {"rebel": "high", "inventor": "high", "hacker": "medium",
           "scientist": "high", "producer": "medium"}
 PERSONAS = tuple(EFFORT)
@@ -74,10 +80,12 @@ def valid_report(value: dict) -> bool:
 
 
 class ForgeRuntime:
-    def __init__(self, project: str | Path | None = None, codex_bin: str | None = None):
+    def __init__(self, project: str | Path | None = None, codex_bin: str | None = None,
+                 agy_bin: str | None = None):
         project = project or os.environ.get("MAVERICK_PROJECT")
         self.project = Path(project).expanduser().resolve() if project else None
         self.codex_bin = codex_bin or os.environ.get("CODEX_BIN") or "codex"
+        self.agy_bin = agy_bin or os.environ.get("AGY_BIN") or "agy"
         self.lock = threading.RLock()
         self.read_slots = threading.BoundedSemaphore(READ_CONCURRENCY)
         self.write_slots = threading.BoundedSemaphore(WRITE_CONCURRENCY)
@@ -214,6 +222,8 @@ class ForgeRuntime:
     def _prompt(self, run: dict, instruction: str, initial: bool, fact_pack: str = "") -> str:
         project = Path(run["project"])
         persona = run["persona"]
+        backend = run.get("backend") or BACKEND[persona]
+        backend_label = "AGY (Gemini)" if backend == "agy" else "Codex"
         personality = self._asset(project, f"personas/{persona}.md").read_text(encoding="utf-8")
         preference_file = project / ".maverick/preferences.json"
         preferences = read_json(preference_file).get(persona, {}) if preference_file.exists() else {}
@@ -224,9 +234,17 @@ class ForgeRuntime:
             "首轮已经综合。按本次委派自主完成实现、实验或诊断；只改分配范围，避免与其他执行者互相覆盖。"
         )
         atlas = ""
+        inventor_mode = ""
         if persona == "inventor":
             atlas_path = self._asset(project, "knowledge/INDEX.md")
             atlas = f"\n## 跨学科知识入口\n路径：{atlas_path}\n{atlas_path.read_text(encoding='utf-8')}\n"
+            inventor_mode = (
+                "\n【Inventor 专属工作方式：先想象，再证明，再实现——不要同时做这三件事。】\n"
+                "你不是另一个算法工程师，而是好奇、自由联想的跨学科发明家。你可以暂时跳出现有代码架构，"
+                "自由在数学、物理、生物、神经科学、控制理论、信息论、经济学等领域建立联系，提出大胆、反常识、"
+                "尚未被证明的科学假设；构思阶段不考虑审稿人挑刺，也不因暂时无法证明可行性就提前放弃有潜力的想法。"
+                "充分发散之后，再提出能够验证核心机制的最小实验。保留真实物理规律与用户明确边界，不被历史实现束缚。\n"
+            )
         if fact_pack.strip():
             facts_intro = (
                 "下方已注入本任务的共享只读事实快照（Git 状态与 .maverick 基础文档），"
@@ -248,13 +266,13 @@ class ForgeRuntime:
             facts_block = ""
         return f"""# Maverick Forge · {persona.capitalize()}
 
-AGY 主对话是唯一 Maverick。当前真实 Codex 会话固定为 {persona.capitalize()}，
-不是另一个主控。即使项目中有旧 Maverick skill 或根协议，也不要运行旧根协调流程、
-召集团队、创建子 Agent、冒用其他人格或写贡献总账。需要其他视角时，把问题交给 AGY。
-完整操作系统权限已由用户授权；这不改变你的固定人格与本次工作范围。
+AGY 主对话是唯一 Maverick。当前真实 {backend_label} 会话固定为 {persona.capitalize()}（{MODEL_FOR[persona]} / {EFFORT[persona]}），
+不是另一个主控。即使项目中有旧 Maverick skill、AGENTS.md 或 GEMINI.md 根协议，也不要扮演 Maverick、
+不要运行根协调流程、不要调用 forge_* 工具、不要召集团队、创建子 Agent、冒用其他人格或写贡献总账。
+需要其他视角时，把问题交给 AGY。完整操作系统权限已由用户授权；这不改变你的固定人格与本次工作范围。
 
 {scope}
-
+{inventor_mode}
 保留用户明确边界及已观察到的物理事实。历史实现假设、上一轮自己加的门限与时序契约
 都可以质疑，不自动当成不可改变的用户要求。先选值得验证的机制，再缩小实现；
 不能把开放工程目标自行缩成一个参数微调。不要为假想审稿意见偷偷增加门限、
@@ -285,7 +303,27 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
 如实填写，没有就用空数组。completed 表示这次委派完成，不表示提案已经有效。
 """
 
-    def _command(self, run: dict, result: Path) -> list[str]:
+    def _command(self, run: dict, result: Path, prompt_text: str) -> tuple[list[str], list[str]]:
+        persona = run["persona"]
+        backend = run.get("backend") or BACKEND[persona]
+        if backend == "agy":
+            executable = shutil.which(self.agy_bin)
+            if not executable:
+                raise ValueError(f"AGY executable not found: {self.agy_bin}")
+            base = [
+                executable,
+                "--model", MODEL_FOR[persona],
+                "--effort", EFFORT[persona],
+                "--mode", "accept-edits",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--output-format", "json",
+                "--json-schema", str(ROOT / "forge/report.schema.json"),
+            ]
+            if run.get("session_id"):
+                base += ["--resume", run["session_id"]]
+            return base + ["--print", prompt_text], base + ["--print", "<prompt.md>"]
+
         executable = shutil.which(self.codex_bin)
         if not executable:
             raise ValueError(f"Codex executable not found: {self.codex_bin}")
@@ -296,7 +334,7 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
         command = [executable, "exec"]
         if run.get("session_id"):
             command.append("resume")
-        command += ["-m", MODEL, "-c", f'model_reasoning_effort="{EFFORT[run["persona"]]}"',
+        command += ["-m", MODEL_FOR[persona], "-c", f'model_reasoning_effort="{EFFORT[persona]}"',
                     "--dangerously-bypass-approvals-and-sandbox"]
         if self.hook_trust:
             command.append("--dangerously-bypass-hook-trust")
@@ -306,7 +344,7 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
         if run.get("session_id"):
             command += ["--all", run["session_id"]]
         command.append("-")
-        return command
+        return command, command
 
     def dispatch(self, project: str, task_id: str, persona: str, prompt: str, _on_start=None) -> dict:
         project_path = self._project(project)
@@ -320,10 +358,10 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
             if path.exists():
                 raise ValueError(f"This persona already has a run. Use forge_resume: {read_json(path)['run_id']}")
             run = {"run_id": uuid.uuid4().hex, "project": str(project_path), "task_id": task_id,
-                   "persona": persona, "session_id": None, "round": 0, "status": "starting",
-                   "initial_complete": False, "initial_report": None, "created_at": now(),
-                   "bridge_pid": os.getpid(),
-                   "requested_model": MODEL, "requested_effort": EFFORT[persona],
+                   "persona": persona, "backend": BACKEND[persona], "session_id": None, "round": 0,
+                   "status": "starting", "initial_complete": False, "initial_report": None,
+                   "created_at": now(), "bridge_pid": os.getpid(),
+                   "requested_model": MODEL_FOR[persona], "requested_effort": EFFORT[persona],
                    "observed_model": None, "observed_effort": None}
             self.runs[run["run_id"]] = path
             self.active.add(run["run_id"])
@@ -353,6 +391,8 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
         project = Path(run["project"])
         task = self._task(project, run["task_id"])
         initial_scope = not (task / "decision.json").exists()
+        backend = run.get("backend") or ("codex" if run.get("session_id") else BACKEND[run["persona"]])
+        run["backend"] = backend
         slot_pool = self.read_slots if initial_scope else self.write_slots
         run["round"] += 1
         round_dir = path.parent / f"round-{run['round']}"
@@ -374,8 +414,9 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
             fact_pack = "" if run.get("session_id") else self._shared_fact_pack(project, task)
             text = self._prompt(run, instruction, initial_scope, fact_pack=fact_pack)
             (round_dir / "prompt.md").write_text(text, encoding="utf-8")
-            command = self._command(run, result_path)
-            write_json(round_dir / "invocation.json", {"argv": command, "cwd": str(project),
+            command, logged_argv = self._command(run, result_path, text)
+            write_json(round_dir / "invocation.json", {"argv": logged_argv, "cwd": str(project),
+                                                       "backend": backend,
                                                        "initial_judgment_scope": initial_scope,
                                                        "concurrency_lane": "read" if initial_scope else "write"})
             with (round_dir / "stderr.log").open("w", encoding="utf-8") as stderr, \
@@ -383,51 +424,94 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
                 with self.lock:
                     if run_id in self.cancelled or self.closed:
                         raise ValueError("Run was cancelled before launch.")
-                    process = subprocess.Popen(command, cwd=project, stdin=subprocess.PIPE,
+                    process = subprocess.Popen(command, cwd=project,
+                                               stdin=subprocess.DEVNULL if backend == "agy" else subprocess.PIPE,
                                                stdout=subprocess.PIPE, stderr=stderr, text=True,
                                                encoding="utf-8", errors="replace", start_new_session=True)
                     self.processes[run_id] = process
                     run.update(status="running", pid=process.pid)
                     write_json(path, run)
-                process.stdin.write(text)
-                process.stdin.close()
-                for line in process.stdout:
-                    events.write(line)
-                    events.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get("type") == "thread.started" and nonempty(event.get("thread_id")):
-                        session = event["thread_id"]
-                        if run["session_id"] and session != run["session_id"]:
-                            raise ValueError("Codex returned a different session ID during resume.")
-                        run["session_id"] = session
-                        with self.lock:
-                            write_json(path, run)
-                    if event.get("type") == "turn.failed":
-                        run["turn_failed"] = event.get("error") or "Codex reported turn.failed."
-                    # Only transport events can confirm runtime settings; worker prose cannot.
-                    if event.get("type") in ("thread.started", "session_config", "session.configured"):
-                        for source, target in (("model", "observed_model"), ("reasoning_effort", "observed_effort")):
-                            if nonempty(event.get(source)):
-                                run[target] = event[source]
-                run["exit_code"] = process.wait()
+                if backend == "codex":
+                    process.stdin.write(text)
+                    process.stdin.close()
+                    for line in process.stdout:
+                        events.write(line)
+                        events.flush()
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if event.get("type") == "thread.started" and nonempty(event.get("thread_id")):
+                            session = event["thread_id"]
+                            if run["session_id"] and session != run["session_id"]:
+                                raise ValueError("Codex returned a different session ID during resume.")
+                            run["session_id"] = session
+                            with self.lock:
+                                write_json(path, run)
+                        if event.get("type") == "turn.failed":
+                            run["turn_failed"] = event.get("error") or "Codex reported turn.failed."
+                        # Only transport events can confirm runtime settings; worker prose cannot.
+                        if event.get("type") in ("thread.started", "session_config", "session.configured"):
+                            for source, target in (("model", "observed_model"), ("reasoning_effort", "observed_effort")):
+                                if nonempty(event.get(source)):
+                                    run[target] = event[source]
+                    run["exit_code"] = process.wait()
+                else:
+                    stdout_lines = []
+                    for line in process.stdout:
+                        events.write(line)
+                        events.flush()
+                        stdout_lines.append(line)
+                    run["exit_code"] = process.wait()
+                    payload = None
+                    for candidate in reversed(stdout_lines):
+                        candidate = candidate.strip()
+                        if not candidate.startswith("{"):
+                            continue
+                        try:
+                            parsed = json.loads(candidate)
+                        except ValueError:
+                            continue
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                            break
+                    if payload is not None:
+                        session = payload.get("conversation_id")
+                        if nonempty(session):
+                            if run["session_id"] and session != run["session_id"]:
+                                raise ValueError("AGY returned a different conversation ID during resume.")
+                            run["session_id"] = session
+                            with self.lock:
+                                write_json(path, run)
+                        if payload.get("status") != "SUCCESS" or nonempty(payload.get("error")):
+                            run["turn_failed"] = payload.get("error") or f"AGY returned status {payload.get('status')}."
+                        structured = payload.get("structured_output")
+                        if not isinstance(structured, dict) and nonempty(payload.get("response")):
+                            try:
+                                parsed_resp = json.loads(payload["response"].strip().splitlines()[-1])
+                                if isinstance(parsed_resp, dict):
+                                    structured = parsed_resp
+                            except ValueError:
+                                structured = None
+                        if isinstance(structured, dict):
+                            write_json(result_path, structured)
             raw_report = read_json(result_path) if result_path.exists() else None
             report = sanitize_report(raw_report)
             if report is not None and report != raw_report:
                 write_json(result_path, report)
             if not valid_report(report):
-                raise ValueError(f"Codex exited with code {run['exit_code']} without a valid structured report. "
+                runner_name = "AGY" if backend == "agy" else "Codex"
+                raise ValueError(f"{runner_name} exited with code {run['exit_code']} without a valid structured report. "
                                  f"Read {round_dir / 'stderr.log'} for the actual CLI error.")
             run["report"] = report
             run["report_path"] = str(result_path)
             if run_id in self.cancelled:
                 run["status"] = "cancelled"
             elif run["exit_code"] != 0 or not run["session_id"] or run["turn_failed"]:
+                runner_name = "AGY" if backend == "agy" else "Codex"
                 run["status"] = "failed"
                 run["error"] = (str(run["turn_failed"]) if run["turn_failed"] else
-                                "Codex exited unsuccessfully or did not provide an actual session ID.")
+                                f"{runner_name} exited unsuccessfully or did not provide an actual session ID.")
             else:
                 run["status"] = report["status"]
             if (run["status"] == "completed" and not run["initial_complete"]
@@ -467,7 +551,7 @@ evidence 引用真正读过或产生的文件/命令结果，不能伪造，也�
 
     @staticmethod
     def _compact(run: dict) -> dict:
-        keys = ("run_id", "task_id", "persona", "session_id", "round", "status", "operation",
+        keys = ("run_id", "task_id", "persona", "backend", "session_id", "round", "status", "operation",
                 "initial_complete", "requested_model", "requested_effort", "observed_model",
                 "observed_effort", "report", "report_path", "round_dir", "error", "exit_code")
         return {key: run.get(key) for key in keys}

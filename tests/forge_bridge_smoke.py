@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 from forge.runtime import ForgeRuntime, PERSONAS, read_json, write_json
 
 
-def fixture(root: Path) -> tuple[Path, Path]:
+def fixture(root: Path) -> tuple[Path, Path, Path]:
     project = root / "project with spaces"
     project.mkdir()
     (project / "input.txt").write_text("A real fixture to inspect.\n")
@@ -33,7 +33,7 @@ def fixture(root: Path) -> tuple[Path, Path]:
         persona = re.search(r"# Maverick Forge · (\w+)", prompt).group(1).lower()
         session = args[-2] if "resume" in args else "session-" + uuid.uuid4().hex
         with pathlib.Path("calls.jsonl").open("a") as target:
-            target.write(json.dumps({"argv": args, "prompt": prompt, "persona": persona, "session": session}) + "\n")
+            target.write(json.dumps({"backend": "codex", "argv": args, "prompt": prompt, "persona": persona, "session": session}) + "\n")
         if "MOCK_NO_SESSION" not in instruction:
             print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
         if "MOCK_WAIT" in instruction:
@@ -56,7 +56,42 @@ def fixture(root: Path) -> tuple[Path, Path]:
         raise SystemExit(2 if "MOCK_FAIL" in instruction else 0)
     '''))
     codex.chmod(0o755)
-    return project, codex
+    agy = root / "fake agy"
+    agy.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r'''
+        import json, pathlib, re, sys, time, uuid
+        args = sys.argv[1:]
+        prompt = args[args.index("--print") + 1]
+        instruction = prompt.split("## 本次委派\n", 1)[-1]
+        persona = re.search(r"# Maverick Forge · (\w+)", prompt).group(1).lower()
+        session = args[args.index("--resume") + 1] if "--resume" in args else "agy-conv-" + uuid.uuid4().hex
+        with pathlib.Path("calls.jsonl").open("a") as target:
+            target.write(json.dumps({"backend": "agy", "argv": args, "prompt": prompt, "persona": persona, "session": session}) + "\n")
+        if "MOCK_WAIT" in instruction:
+            time.sleep(20)
+        evidence = ["input.txt"]
+        files_changed = []
+        commands_run = ["read input.txt"]
+        if "MOCK_TRAILING_BLANK" in instruction:
+            evidence = ["input.txt", "", "   "]
+            files_changed = [""]
+            commands_run = ["read input.txt", " "]
+        elif "MOCK_ALL_BLANK_EVIDENCE" in instruction:
+            evidence = ["", "  "]
+        report = {"status": "completed", "summary": persona + " invented a bold mechanism",
+                  "next_step": "Test the minimal discriminating experiment.", "evidence": evidence,
+                  "files_changed": files_changed, "commands_run": commands_run}
+        payload = {
+            "conversation_id": "" if "MOCK_NO_SESSION" in instruction else session,
+            "status": "ERROR" if "MOCK_FAIL" in instruction else "SUCCESS",
+            "error": "mock agy failure" if "MOCK_FAIL" in instruction else "",
+            "structured_output": None if "MOCK_BAD_REPORT" in instruction else report,
+            "response": "not json" if "MOCK_BAD_REPORT" in instruction else json.dumps(report),
+        }
+        print(json.dumps(payload), flush=True)
+        raise SystemExit(2 if "MOCK_FAIL" in instruction else 0)
+    '''))
+    agy.chmod(0o755)
+    return project, codex, agy
 
 
 def reject(function, *args, **kwargs):
@@ -68,8 +103,8 @@ def reject(function, *args, **kwargs):
 
 
 def test_lifecycle(root: Path):
-    project, codex = fixture(root)
-    runtime = ForgeRuntime(project, str(codex))
+    project, codex, agy = fixture(root)
+    runtime = ForgeRuntime(project, str(codex), str(agy))
     reject(runtime.decide, str(project), "task", "Choose a route too early")
     reject(runtime.dispatch, str(project), "../escape", "rebel", "Question this")
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -79,13 +114,24 @@ def test_lifecycle(root: Path):
     assert all(result["initial_complete"] for result in results), results
     assert len({result["session_id"] for result in results}) == 5
     assert all(result["observed_model"] is None for result in results)
+    inventor_res = next(r for r in results if r["persona"] == "inventor")
+    assert inventor_res["backend"] == "agy" and inventor_res["requested_model"] == "gemini-4-neon-high"
     calls = [json.loads(line) for line in (project / "calls.jsonl").read_text().splitlines()]
     for call in calls:
-        assert "--dangerously-bypass-approvals-and-sandbox" in call["argv"]
-        assert "--dangerously-bypass-hook-trust" in call["argv"]
-        assert call["argv"][call["argv"].index("-m") + 1] == "gpt-6.2-sol"
         assert (ROOT / "personas" / f"{call['persona']}.md").read_text() in call["prompt"]
-        assert "不要运行旧根协调流程" in call["prompt"]
+        assert "不要运行根协调流程" in call["prompt"]
+        if call["persona"] == "inventor":
+            assert call["backend"] == "agy"
+            assert call["argv"][call["argv"].index("--model") + 1] == "gemini-4-neon-high"
+            assert call["argv"][call["argv"].index("--effort") + 1] == "high"
+            assert "--disable-slash-commands" in call["argv"]
+            assert "--dangerously-skip-permissions" in call["argv"]
+            assert "先想象，再证明，再实现" in call["prompt"]
+        else:
+            assert call["backend"] == "codex"
+            assert "--dangerously-bypass-approvals-and-sandbox" in call["argv"]
+            assert "--dangerously-bypass-hook-trust" in call["argv"]
+            assert call["argv"][call["argv"].index("-m") + 1] == "gpt-6.2-sol"
     inventor = next(call for call in calls if call["persona"] == "inventor")
     assert (ROOT / "knowledge/INDEX.md").read_text() in inventor["prompt"]
     reject(runtime.dispatch, str(project), "task", "rebel", "Duplicate")
@@ -93,6 +139,12 @@ def test_lifecycle(root: Path):
     assert state["missing_personas"] == ["maverick"]
     runtime.decide(str(project), "task", "Use the alternative mechanism; compare the two actual predictions.")
     assert runtime.report(str(project), "task")["initial_complete"]
+    # Verify Inventor resumes via AGY --resume with the exact same conversation ID.
+    inv_continued = runtime.resume(inventor_res["run_id"], "Propose the minimal discriminating experiment.")
+    assert inv_continued["session_id"] == inventor_res["session_id"] and inv_continued["round"] == 2
+    inv_resume_call = json.loads((project / "calls.jsonl").read_text().splitlines()[-1])
+    assert inv_resume_call["backend"] == "agy"
+    assert inv_resume_call["argv"][inv_resume_call["argv"].index("--resume") + 1] == inventor_res["session_id"]
     rebel = next(result for result in results if result["persona"] == "rebel")
     initial_id = f"forge-initial-rebel-{rebel['run_id'][:8]}"
     revised = runtime.record(str(project), "task", "rebel", "direction", "Questioned the inherited constraint",
@@ -115,8 +167,8 @@ def test_lifecycle(root: Path):
 
 
 def test_failure_cancel_recovery(root: Path):
-    project, codex = fixture(root)
-    runtime = ForgeRuntime(project, str(codex))
+    project, codex, agy = fixture(root)
+    runtime = ForgeRuntime(project, str(codex), str(agy))
     for token in ("MOCK_FAIL", "MOCK_BAD_REPORT", "MOCK_NO_SESSION"):
         result = runtime.dispatch(str(project), token, "rebel", token)
         assert result["status"] == "failed" and not result["initial_complete"], result
@@ -168,13 +220,14 @@ def test_failure_cancel_recovery(root: Path):
                 runtime.cancel(worker["run_id"])
         assert all(future.result(timeout=8)["status"] == "cancelled" for future in pending)
         calls = [json.loads(line) for line in (project / "calls.jsonl").read_text().splitlines()]
-        assert not any(call["persona"] == queued["persona"] and "resume" in call["argv"]
+        assert not any(call["persona"] == queued["persona"]
+                       and ("resume" in call["argv"] or "--resume" in call["argv"])
                        and "MOCK_WAIT" in call["prompt"] for call in calls)
     recover_path = project / ".maverick/forge/tasks/MOCK_FAIL/rebel/run.json"
     saved = read_json(recover_path)
     saved.update(status="queued", bridge_pid=None, pid=None)
     write_json(recover_path, saved)
-    restored = ForgeRuntime(project, str(codex))
+    restored = ForgeRuntime(project, str(codex), str(agy))
     assert restored.status(str(project), "MOCK_FAIL")["workers"]["rebel"]["status"] == "interrupted"
     assert restored.resume(saved["run_id"], "Continue the same recovered persona")["status"] == "completed"
     restored.close()
@@ -182,10 +235,10 @@ def test_failure_cancel_recovery(root: Path):
 
 
 def test_mcp(root: Path):
-    project, codex = fixture(root)
+    project, codex, agy = fixture(root)
     process = subprocess.Popen([sys.executable, str(ROOT / "forge/server.py"), "--project", str(project)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, env={**os.environ, "CODEX_BIN": str(codex)})
+                               text=True, env={**os.environ, "CODEX_BIN": str(codex), "AGY_BIN": str(agy)})
     def send(number, method, params):
         process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
         process.stdin.flush()
@@ -221,14 +274,14 @@ def test_mcp(root: Path):
 
 
 def test_v2_sanitize_fact_pack_and_posture(root: Path):
-    project, codex = fixture(root)
+    project, codex, agy = fixture(root)
     (project / ".maverick/knowledge").mkdir(parents=True)
     (project / ".maverick/PROJECT.md").write_text("# Project Fact\nUnique marker: FACT_PACK_PROJECT_OK\n")
     (project / ".maverick/STATE.md").write_text("# State Fact\nUnique marker: FACT_PACK_STATE_OK\n")
     (project / ".maverick/knowledge/INDEX.md").write_text("# Index Fact\nUnique marker: FACT_PACK_INDEX_OK\n")
-    runtime = ForgeRuntime(project, str(codex))
+    runtime = ForgeRuntime(project, str(codex), str(agy))
 
-    # 1. Trailing blank strings in evidence/files_changed/commands_run are auto-cleaned.
+    # 1. Trailing blank strings in evidence/files_changed/commands_run are auto-cleaned (both Codex and AGY).
     cleaned = runtime.dispatch(str(project), "v2-clean", "rebel", "MOCK_TRAILING_BLANK")
     assert cleaned["status"] == "completed" and cleaned["initial_complete"], cleaned
     assert cleaned["report"]["evidence"] == ["input.txt"]
@@ -236,6 +289,10 @@ def test_v2_sanitize_fact_pack_and_posture(root: Path):
     assert cleaned["report"]["commands_run"] == ["read input.txt"]
     disk_report = read_json(Path(cleaned["report_path"]))
     assert disk_report["evidence"] == ["input.txt"]
+
+    inv_cleaned = runtime.dispatch(str(project), "v2-clean", "inventor", "MOCK_TRAILING_BLANK")
+    assert inv_cleaned["status"] == "completed" and inv_cleaned["initial_complete"], inv_cleaned
+    assert inv_cleaned["backend"] == "agy" and inv_cleaned["report"]["evidence"] == ["input.txt"]
 
     # 2. All-blank evidence still fails initial_complete (honesty preserved).
     all_blank = runtime.dispatch(str(project), "v2-clean", "scientist", "MOCK_ALL_BLANK_EVIDENCE")

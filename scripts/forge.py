@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 NAME = "maverick-forge"
 MODEL = "gemini-4-neon-high"
 ROLES = ("maverick", "rebel", "inventor", "hacker", "scientist", "producer")
@@ -129,16 +129,19 @@ Use project knowledge on demand; Inventor also uses the cross-disciplinary atlas
 `.agents/skills/maverick-forge/knowledge/INDEX.md`.
 
 Invoking Forge means all six real personalities participate in each user-level task:
-five independent Codex initial judgments, then Maverick's synthesis. Follow-up is
-targeted, with the same persona and saved Codex session. There is no mode selector.
-Only actual returned work counts; a controller perspective is not another participant.
-Forge run state under `.maverick/forge/tasks/` and the contribution ledger preserve
-history across sessions. Old STATE wording is history, not the current protocol.
+five independent initial judgments (Inventor on AGY Gemini 4 Neon high; Rebel,
+Scientist, Hacker and Producer on Codex GPT-6.2 Sol), then Maverick's synthesis.
+Follow-up is targeted, with the same persona and saved session. There is no mode
+selector. Only actual returned work counts; a controller perspective is not another
+participant. Forge run state under `.maverick/forge/tasks/` and the contribution
+ledger preserve history across sessions. Old STATE wording is history, not the
+current protocol.
 
-A Codex process launched by Forge keeps the persona injected by its controller.
-It is a worker even though `codex exec` creates a top-level CLI session. It must not
-adopt Maverick, re-run the legacy root protocol, dispatch another team or write the
-central contribution ledger. Report requests for other perspectives to AGY.
+A Codex or headless AGY worker launched by Forge keeps the persona injected by its
+controller. It is a worker even though `codex exec` or `agy --print` creates a
+top-level CLI session. It must not adopt Maverick, re-run the legacy root protocol,
+call `forge_*` tools, dispatch another team or write the central contribution ledger.
+Report requests for other perspectives to AGY.
 The old Maverick installation remains available only when explicitly requested;
 its root scheduling instructions do not govern a Forge worker.
 
@@ -181,10 +184,12 @@ def merge_guidance(text: str, kind: str):
     return text.rstrip() + ("\n\n" if text.strip() else "") + block + "\n", legacy
 
 
-def mcp_entry(project: Path, target: Path, codex):
+def mcp_entry(project: Path, target: Path, codex, agy=None):
     env = {"PYTHONUNBUFFERED": "1", "MAVERICK_PROJECT": str(project)}
     if codex:
         env["CODEX_BIN"] = codex
+    if agy:
+        env["AGY_BIN"] = agy
     return {"command": sys.executable, "args": [str(target / "forge/server.py")],
             "cwd": str(project), "env": env, "timeoutSeconds": -1,
             "tools": {tool: {"eager": True, "background": "always" if tool in
@@ -243,7 +248,7 @@ def install(args):
     servers = mcp.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"mcpServers must be an object: {mcp_path}")
-    servers[NAME] = mcp_entry(project, target, codex)
+    servers[NAME] = mcp_entry(project, target, codex, agy)
     writes[mcp_path] = json_text(mcp).encode()
     settings_path = gemini / "antigravity-cli/settings.json"
     settings = read_object(settings_path)
@@ -342,12 +347,14 @@ def doctor(args):
     missing = [name for name in required if not (target / name).is_file()]
     mcp = read_object(project / ".agents/mcp_config.json").get("mcpServers", {}).get(NAME, {})
     settings = read_object(gemini / "antigravity-cli/settings.json")
-    expected = mcp_entry(project, target, codex)
+    expected = mcp_entry(project, target, codex, agy)
     config_ok = all(mcp.get(key) == expected[key] for key in ("command", "args", "cwd", "timeoutSeconds", "tools"))
     config_ok = config_ok and all(mcp.get("env", {}).get(key) == value for key, value in
                                  {"PYTHONUNBUFFERED": "1", "MAVERICK_PROJECT": str(project)}.items())
     configured_codex = mcp.get("env", {}).get("CODEX_BIN")
+    configured_agy = mcp.get("env", {}).get("AGY_BIN")
     config_ok = config_ok and (not configured_codex or configured_codex == codex)
+    config_ok = config_ok and (not configured_agy or configured_agy == agy)
     permissions_ok = all(settings.get(key) == value for key, value in PERMISSIONS.items())
     static = {"package_complete": bool(info) and not missing, "mcp_config": config_ok,
               "full_permissions": permissions_ok}
@@ -386,7 +393,7 @@ def doctor(args):
             "missing_files": missing, "project_knowledge_ready": bool(knowledge_ready(project)),
             "runtime_ready": all(runtime.values()) if runtime else None, "runtime_checks": runtime,
             "live_roundtrip": "NOT_TESTED_BY_DOCTOR", "controller_model": MODEL,
-            "codex_model": "gpt-6.2-sol", "notes": notes}
+            "inventor_model": MODEL, "codex_model": "gpt-6.2-sol", "notes": notes}
 
 
 def start(args):
@@ -414,6 +421,7 @@ def start(args):
     if not isinstance(server, dict):
         raise ValueError("Forge MCP entry is missing. Run install again.")
     server.setdefault("env", {})["CODEX_BIN"] = codex
+    server["env"]["AGY_BIN"] = agy
     write(mcp_path, json_text(mcp).encode())
     info.update(agy_bin=agy, codex_bin=codex)
     write(project / ".maverick/forge-manifest.json", json_text(info).encode())

@@ -1,9 +1,10 @@
-# Forge 2.0.0：运行边界与协议
+# Forge 2.1.0：运行边界与协议
 
 ## 两种执行者，六个人格
 
-AGY 是 Maverick 主对话。五个 Codex CLI 会话独立加载人格，并持续绑定同一角色。
-MCP 桥接仅做进程、会话和结果管理，不内置另一个模型、模型路由或后台决策服务。
+AGY 主对话担任 Maverick；五个独立 Worker 中，**Inventor 运行在无头 AGY 会话（`gemini-4-neon-high` · `high`）**，
+**Rebel、Scientist、Hacker、Producer 运行在 Codex CLI 会话（`gpt-6.2-sol`）**，均持续绑定同一角色。
+MCP 桥接仅做进程、会话和结果管理，不内置模型路由或后台决策服务。
 
 一次调用由人格原文、该人格的项目偏好、必要事实入口、当前委派组成。
 首轮准备独立意见；Maverick 综合后沿相关会话继续工作。所有轮次使用完整 OS 权限。
